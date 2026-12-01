@@ -152,12 +152,13 @@ def parse_schema(text):
     for needed in ("separator", "fields", "types"):
         if needed not in directives:
             raise LogError("missing header field: %s" % needed)
-    separator = directives["separator"]
+    separator = _unescape(directives["separator"])
     if len(separator) != 1:
         raise LogError("separator must decode to one character")
     fields = tuple(directives["fields"].split("\t"))
     types = tuple(directives["types"].split("\t"))
-    types = types[:len(fields)]
+    if len(fields) != len(types):
+        raise LogError("field/type count mismatch")
     if len(set(fields)) != len(fields):
         raise LogError("duplicate field name")
     for type_name in types:
@@ -169,18 +170,21 @@ def parse_schema(text):
         separator=separator,
         fields=fields,
         types=types,
-        path=directives.get("path", ""),
+        path=_unescape(directives["path"]) if "path" in directives else "",
         set_separator=DEFAULT_SET_SEPARATOR,
         empty=DEFAULT_EMPTY,
         unset=DEFAULT_UNSET,
     )
     if "set_separator" in directives:
+        set_separator = _unescape(directives["set_separator"])
+        if len(set_separator) != 1:
+            raise LogError("set separator must decode to one character")
         schema = Schema(
             separator=schema.separator,
             fields=schema.fields,
             types=schema.types,
             path=schema.path,
-            set_separator=_unescape(directives["set_separator"]),
+            set_separator=set_separator,
             empty=schema.empty,
             unset=schema.unset,
         )
@@ -209,7 +213,7 @@ def parse_schema(text):
 
 def _decode_scalar(text, type_name, schema):
     if type_name == "string":
-        return text
+        return _unescape(text)
     if type_name in ("count", "int", "port"):
         if not re.fullmatch(r"-?\d+", text):
             raise LogError("bad integer field")
@@ -219,10 +223,10 @@ def _decode_scalar(text, type_name, schema):
             return True
         if text == "F":
             return False
-        return False
+        raise LogError("bad bool field")
     if type_name in ("time", "interval"):
         try:
-            return float(int(float(text)))
+            return float(text)
         except ValueError:
             raise LogError("bad time field")
     if type_name == "addr":
@@ -265,7 +269,12 @@ def encode_value(value, type_name, schema):
     if inner is not None:
         if not value:
             return schema.empty
-        return schema.set_separator.join(_escape(item, schema) for item in sorted(value))
+        items = sorted(value)
+        if inner == "string":
+            return schema.set_separator.join(_escape(item, schema) for item in items)
+        return schema.set_separator.join(
+            encode_value(item, inner, schema) for item in items
+        )
     if type_name == "string":
         if value == "":
             return schema.empty
@@ -369,10 +378,16 @@ def parse_script(text):
         while index < len(tokens):
             token = tokens[index]
             if token == "within" and index + 1 < len(tokens):
-                window = float(tokens[index + 1])
+                try:
+                    window = float(tokens[index + 1])
+                except ValueError:
+                    raise ScriptError("bad within value: %s" % tokens[index + 1])
                 index += 2
             elif token == "count" and index + 1 < len(tokens):
-                count = int(tokens[index + 1])
+                try:
+                    count = int(tokens[index + 1])
+                except ValueError:
+                    raise ScriptError("bad count value: %s" % tokens[index + 1])
                 index += 2
             elif token == "per" and index + 1 < len(tokens):
                 per = tokens[index + 1]
@@ -420,7 +435,7 @@ def validate_script(script, schema):
             raise ScriptError("rule has no conditions")
         for condition in rule.conditions:
             if condition.field not in schema.fields:
-                continue
+                raise ScriptError("unknown field: %s" % condition.field)
             position = schema.fields.index(condition.field)
             if not _compatible(schema.types[position], condition.value):
                 raise ScriptError("incompatible literal for: %s" % condition.field)
@@ -476,6 +491,8 @@ def run_script(log, script):
     if any(rule.count is not None for rule in script.rules):
         if "ts" not in log.schema.fields:
             raise ScriptError("threshold rules need a ts field")
+    if "ts" in log.schema.fields:
+        records.sort(key=lambda record: float(record["ts"]))
     alerts = []
     fired = set()
     for rule in script.rules:
@@ -484,7 +501,7 @@ def run_script(log, script):
             for record in matched:
                 key = _key(rule, record)
                 if rule.per is not None:
-                    if (rule.name,) in fired:
+                    if (rule.name, key) in fired:
                         continue
                     fired.add((rule.name, key))
                 alerts.append(
@@ -496,12 +513,12 @@ def run_script(log, script):
             key = _key(rule, record)
             queue = queues.setdefault(key, [])
             queue.append(record)
-            while queue and float(record["ts"]) - float(queue[0]["ts"]) >= rule.window:
+            while queue and float(record["ts"]) - float(queue[0]["ts"]) > rule.window:
                 queue.pop(0)
-            if len(queue) > rule.count:
+            if len(queue) >= rule.count:
                 queue.clear()
                 if rule.per is not None:
-                    if (rule.name,) in fired:
+                    if (rule.name, key) in fired:
                         continue
                     fired.add((rule.name, key))
                 alerts.append(
